@@ -1,0 +1,30 @@
+# Configure .env next to this file.
+# docker compose up -d
+services:
+  linear-mcp:
+    image: ghcr.io/streaming-tech/linear-mcp:latest
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      LINEAR_API_KEY: ${LINEAR_API_KEY:?Set LINEAR_API_KEY in .env}
+      LINEAR_WORKSPACE_ID: ${LINEAR_WORKSPACE_ID:-}
+      PORT: ${PORT:-8000}
+    ports:
+      - '127.0.0.1:${PORT:-8000}:${PORT:-8000}'
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - "import os; from urllib.request import urlopen; urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=3).close()"
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3

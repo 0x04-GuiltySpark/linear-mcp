@@ -1,0 +1,419 @@
+"""Authenticated Linear access; credentials and upstream endpoints stay inside the sidecar."""
+
+import asyncio
+import json
+import os
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import datetime
+
+import httpx
+import jsonschema
+from mcp import ClientSession
+from mcp.client.streamable_http import streamable_http_client
+from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
+
+from src.security import Redactor
+
+GRAPHQL_URL = "https://api.linear.app/graphql"
+MCP_URL = "https://mcp.linear.app/mcp"
+MAX_BYTES = 16 * 1024 * 1024
+TIMEOUT = 30
+PAGE_INFO = "pageInfo { hasNextPage endCursor }"
+COMPLETION_SCHEMA = {
+    "type": "object",
+    "properties": {"execution_status": {"const": "completed"}, "result_omitted": {"const": True}},
+    "required": ["execution_status", "result_omitted"],
+}
+
+
+class ServiceError(Exception):
+    def __init__(self, code: str, message: str, **details):
+        super().__init__(message)
+        self.code = code
+        self.details = details
+
+
+@dataclass(frozen=True)
+class Settings:
+    api_key: str = field(repr=False)
+    workspace_id: str = ""
+
+    @classmethod
+    def from_env(cls):
+        return cls(
+            os.environ.get("LINEAR_API_KEY", "").strip(),
+            os.environ.get("LINEAR_WORKSPACE_ID", "").strip(),
+        )
+
+
+def result(value, error=False):
+    return CallToolResult(
+        isError=error,
+        content=[TextContent(type="text", text=json.dumps(value, ensure_ascii=False))],
+        structuredContent=value,
+    )
+
+
+def helper_tools():
+    inspection = ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True)
+    empty = {"type": "object", "properties": {}, "additionalProperties": False}
+    page = {
+        "type": "object",
+        "properties": {
+            "first": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50},
+            "after": {"type": ["string", "null"]},
+        },
+        "additionalProperties": False,
+    }
+    inbox = json.loads(json.dumps(page))
+    inbox["properties"]["since"] = {"type": ["string", "null"]}
+    return [
+        Tool(
+            name="linear_identity",
+            description="Read the credential's user and workspace. Bootstrap only: other tools require matching LINEAR_WORKSPACE_ID. The API key determines the user.",
+            inputSchema=empty,
+            annotations=inspection,
+        ),
+        Tool(
+            name="linear_inbox",
+            description="Read one page of the verified user's Inbox, including read and unread entries. Optional since filters updatedAt inclusively using a timezone-aware ISO timestamp. Never changes read/snooze state. Use pageInfo to continue.",
+            inputSchema=inbox,
+            annotations=inspection,
+        ),
+        Tool(
+            name="linear_assigned_issues",
+            description="Read one page of the verified user's active in-progress assigned issues and current status-entry timestamps for 30-day reminders. Use pageInfo to continue.",
+            inputSchema=page,
+            annotations=inspection,
+        ),
+        Tool(
+            name="linear_capabilities",
+            description="Verify identity, official MCP discovery, Inbox and assigned-issue API access using read-only probes. Reports gaps explicitly.",
+            inputSchema=empty,
+            annotations=inspection,
+        ),
+    ]
+
+
+class Linear:
+    def __init__(self, settings: Settings, client: httpx.AsyncClient, upstream=None):
+        self.settings = settings
+        self.client = client
+        self.redactor = Redactor(settings.api_key)
+        self.upstream = upstream or self.connect_upstream
+        self.capacity = asyncio.Semaphore(4)
+
+    def require_key(self):
+        if not self.settings.api_key:
+            raise ServiceError("AUTH_NOT_CONFIGURED", "Set this sidecar's LINEAR_API_KEY.")
+
+    async def graphql(self, query: str, variables: dict | None = None):
+        self.require_key()
+        # Personal API keys use the raw key here; hosted MCP uses Bearer below.
+        async with self.client.stream(
+            "POST",
+            GRAPHQL_URL,
+            headers={"Authorization": self.settings.api_key},
+            json={"query": query, "variables": variables or {}},
+        ) as response:
+            if response.status_code in {401, 403}:
+                raise ServiceError(
+                    "ACCESS_DENIED",
+                    "Linear rejected this installation's credential or permissions.",
+                )
+            if response.status_code == 429:
+                raise ServiceError(
+                    "RATE_LIMITED", "Linear rate limit reached; retry after backoff."
+                )
+            if response.status_code != 200:
+                raise ServiceError(
+                    "UPSTREAM_ERROR", "Linear API request failed.", http_status=response.status_code
+                )
+            body = bytearray()
+            async for chunk in response.aiter_bytes():
+                body.extend(chunk)
+                if len(body) > MAX_BYTES:
+                    raise ServiceError(
+                        "RESPONSE_LIMIT",
+                        "API page exceeds 16 MiB; retry with a smaller first value.",
+                    )
+        payload = json.loads(body)
+        if payload.get("errors"):
+            codes = {
+                str(item.get("extensions", {}).get("code", "GRAPHQL_ERROR"))
+                for item in payload["errors"]
+            }
+            raise ServiceError(
+                "RATE_LIMITED" if "RATELIMITED" in codes else "GRAPHQL_ERROR",
+                "Linear returned GraphQL errors; this read is incomplete.",
+                upstream_codes=sorted(codes),
+                upstream_messages=[
+                    self.redactor.text(str(item.get("message", "GraphQL error")))[:1000]
+                    for item in payload["errors"][:10]
+                ],
+            )
+        if not isinstance(payload.get("data"), dict):
+            raise ServiceError("UPSTREAM_ERROR", "Linear returned no query data.")
+        return payload["data"]
+
+    async def identity(self, require_expected=True):
+        data = await self.graphql("query { viewer { id name } organization { id name urlKey } }")
+        identity = {"user": data["viewer"], "workspace": data["organization"]}
+        if require_expected and not self.settings.workspace_id:
+            raise ServiceError(
+                "IDENTITY_NOT_CONFIGURED",
+                "Inspect linear_identity, then configure LINEAR_WORKSPACE_ID before using account tools.",
+            )
+        if self.settings.workspace_id and identity["workspace"]["id"] != self.settings.workspace_id:
+            raise ServiceError(
+                "IDENTITY_MISMATCH",
+                "Credential does not match this installation's configured workspace. No fallback attempted.",
+            )
+        return identity
+
+    @asynccontextmanager
+    async def connect_upstream(self):
+        self.require_key()
+
+        async with (
+            httpx.AsyncClient(
+                headers={"Authorization": f"Bearer {self.settings.api_key}"},
+                timeout=TIMEOUT,
+                follow_redirects=False,
+                trust_env=False,
+            ) as client,
+            streamable_http_client(MCP_URL, http_client=client) as (read, write, _),
+            ClientSession(read, write) as session,
+        ):
+            await session.initialize()
+            yield session
+
+    async def upstream_tools(self, session):
+        tools = []
+        cursor = None
+        for _ in range(100):
+            page = await session.list_tools(cursor=cursor)
+            tools.extend(page.tools)
+            if not page.nextCursor:
+                break
+            if cursor == page.nextCursor:
+                raise ServiceError("UPSTREAM_ERROR", "Upstream tool discovery repeated its cursor.")
+            cursor = page.nextCursor
+        else:
+            raise ServiceError(
+                "RESPONSE_LIMIT", "Upstream tool discovery exceeded its page budget."
+            )
+        names = [tool.name for tool in tools]
+        if len(set(names)) != len(names) or set(names) & {tool.name for tool in helper_tools()}:
+            raise ServiceError(
+                "CAPABILITY_CHANGED",
+                "Upstream tool names conflict with local helpers or each other.",
+            )
+        # Preserve local schema references when adding the bounded completion alternative.
+        exposed = []
+        for tool in tools:
+            if tool.outputSchema:
+                original = dict(tool.outputSchema)
+                original.setdefault("$id", f"urn:linear-mcp:tool:{tool.name}")
+                tool = tool.model_copy(
+                    update={
+                        "outputSchema": {"type": "object", "anyOf": [original, COMPLETION_SCHEMA]}
+                    }
+                )
+            exposed.append(tool)
+        return exposed
+
+    async def list_tools(self):
+        helpers = helper_tools()
+        if not all((self.settings.api_key, self.settings.workspace_id)):
+            return helpers
+        try:
+            async with asyncio.timeout(TIMEOUT), self.capacity:
+                await self.identity()
+                async with self.upstream() as session:
+                    return helpers + await self.upstream_tools(session)
+        except Exception:
+            # Keep bootstrap/diagnostic tools discoverable during auth or upstream outages.
+            return helpers
+
+    async def inbox(self, user_id: str, first=50, after=None, since=None):
+        if since is not None:
+            stamp = datetime.fromisoformat(since.replace("Z", "+00:00"))
+            if stamp.tzinfo is None:
+                raise ServiceError("INVALID_ARGUMENT", "since must include a timezone.")
+        query = (
+            """query Inbox($first:Int!, $after:String, $filter:NotificationFilter) {
+          notifications(first:$first, after:$after, filter:$filter, orderBy:createdAt) {
+            nodes { id type createdAt updatedAt readAt snoozedUntilAt title subtitle url
+              user { id } actor { name }
+              ... on IssueNotification { issue { id identifier title url } comment { body } }
+            }
+        """
+            + PAGE_INFO
+            + " } }"
+        )
+        data = await self.graphql(
+            query,
+            {
+                "first": first,
+                "after": after,
+                "filter": {"updatedAt": {"gte": since}} if since else None,
+            },
+        )
+        notifications = data["notifications"]
+        if any(item["user"]["id"] != user_id for item in notifications["nodes"]):
+            raise ServiceError("IDENTITY_MISMATCH", "Inbox returned a different recipient.")
+        return notifications
+
+    async def assigned_issues(self, user_id: str, first=50, after=None):
+        query = (
+            """query Assigned($first:Int!, $after:String, $user:String!) {
+          user(id:$user) { assignedIssues(first:$first, after:$after, filter:{state:{type:{eq:"started"}}}) {
+            nodes { id identifier title url assignee { id } state { id name type }
+              stateHistory(first:1) { nodes { id startedAt endedAt stateId } pageInfo { hasNextPage endCursor } }
+            }
+        """
+            + PAGE_INFO
+            + " } } }"
+        )
+        data = await self.graphql(query, {"first": first, "after": after, "user": user_id})
+        issues = data["user"]["assignedIssues"]
+        for issue in issues["nodes"]:
+            if issue["assignee"] is None or issue["assignee"]["id"] != user_id:
+                raise ServiceError(
+                    "IDENTITY_MISMATCH", "Assigned issue returned a different assignee."
+                )
+            history = issue.pop("stateHistory")
+            issue["status_entered_at"] = None
+            if issue["state"]["type"] != "started":
+                continue
+            seen = set()
+            for _ in range(100):
+                current = [
+                    span
+                    for span in history["nodes"]
+                    if span["endedAt"] is None and span["stateId"] == issue["state"]["id"]
+                ]
+                if len(current) == 1:
+                    issue["status_entered_at"] = current[0]["startedAt"]
+                    break
+                cursor = history["pageInfo"]["endCursor"]
+                if (
+                    current
+                    or not history["pageInfo"]["hasNextPage"]
+                    or not cursor
+                    or cursor in seen
+                ):
+                    raise ServiceError(
+                        "STATUS_HISTORY_UNAVAILABLE",
+                        "Cannot establish when an in-progress issue entered its current state.",
+                    )
+                seen.add(cursor)
+                page = await self.graphql(
+                    "query StateHistory($id:String!, $after:String!) { issue(id:$id) { stateHistory(first:100, after:$after) { nodes { id startedAt endedAt stateId } "
+                    + PAGE_INFO
+                    + " } } }",
+                    {"id": issue["id"], "after": cursor},
+                )
+                history = page["issue"]["stateHistory"]
+            else:
+                raise ServiceError(
+                    "RESPONSE_LIMIT",
+                    "Issue state history exceeds the read budget; no reminder age inferred.",
+                )
+        return issues
+
+    async def call(self, name: str, arguments: dict):
+        mutation = False
+        try:
+            async with asyncio.timeout(TIMEOUT), self.capacity:
+                helpers = {tool.name: tool for tool in helper_tools()}
+                if name in helpers:
+                    jsonschema.validate(arguments, helpers[name].inputSchema)
+                if name == "linear_identity":
+                    response = result(await self.identity(False))
+                else:
+                    identity = await self.identity()
+                    if name in {"linear_inbox", "linear_assigned_issues"}:
+                        page = await (
+                            self.inbox(identity["user"]["id"], **arguments)
+                            if name == "linear_inbox"
+                            else self.assigned_issues(identity["user"]["id"], **arguments)
+                        )
+                        response = result({"identity": identity, **page})
+                    else:
+                        async with self.upstream() as session:
+                            tools = await self.upstream_tools(session)
+                            if name == "linear_capabilities":
+                                await self.inbox(identity["user"]["id"], first=1)
+                                await self.assigned_issues(identity["user"]["id"], first=1)
+                                response = result(
+                                    {
+                                        "identity": identity,
+                                        "inbox": True,
+                                        "assigned_issues": True,
+                                        "tools": [tool.name for tool in tools],
+                                    }
+                                )
+                            else:
+                                selected = next((tool for tool in tools if tool.name == name), None)
+                                if selected is None:
+                                    raise ServiceError(
+                                        "UNKNOWN_TOOL",
+                                        "Rediscover this installation's tools before retrying.",
+                                    )
+                                jsonschema.validate(arguments, selected.inputSchema)
+                                mutation = not (
+                                    selected.annotations
+                                    and selected.annotations.readOnlyHint is True
+                                )
+                                # One attempt only. A transport failure after this point may mean a write completed.
+                                response = await session.call_tool(name, arguments)
+            safe = self.redactor.data(
+                response.model_dump(mode="json", by_alias=True, exclude_none=True)
+            )
+            if len(self.redactor.encode(safe)) > MAX_BYTES:
+                if mutation and not response.isError:
+                    data = safe.get("structuredContent") or {}
+                    references = {
+                        key: data[key]
+                        for key in ("id", "url", "identifier")
+                        if isinstance(data.get(key), str) and len(data[key]) < 1000
+                    }
+                    return result(
+                        {
+                            "tool": name,
+                            "execution_status": "completed",
+                            "references": references,
+                            "result_omitted": True,
+                            "message": "Linear acknowledged the write, but its result exceeds 16 MiB. Do not repeat it; inspect the affected item with a bounded read.",
+                        }
+                    )
+                raise ServiceError(
+                    "RESPONSE_LIMIT",
+                    "Tool response exceeds 16 MiB. Request smaller pages. If this was a write, reconcile it through a read before another attempt.",
+                    execution_status="uncertain" if mutation else "read_only",
+                )
+            return CallToolResult.model_validate(safe)
+        except ServiceError as error:
+            details = {"code": error.code, "message": str(error), **error.details}
+        except (jsonschema.ValidationError, ValueError, TypeError):
+            details = {
+                "code": "INVALID_ARGUMENT",
+                "message": "Invalid tool arguments or timestamp; inspect the tool schema.",
+            }
+        except (httpx.HTTPError, TimeoutError):
+            details = {
+                "code": "UPSTREAM_UNAVAILABLE",
+                "message": "Linear request failed or timed out. No operation was replayed.",
+            }
+        except Exception:
+            details = {
+                "code": "UPSTREAM_UNAVAILABLE",
+                "message": "Linear transport or response failed. No operation was replayed.",
+            }
+        details["execution_status"] = (
+            "uncertain; reconcile before another write" if mutation else "no_write_started"
+        )
+        return result(self.redactor.data({"error": details}), True)

@@ -1,0 +1,45 @@
+# No host port is published. Attach your MCP client to the mcp network.
+# Configure .env, then run: docker compose -f docker-compose.sidecar.yml up -d
+services:
+  linear-mcp:
+    image: ghcr.io/streaming-tech/linear-mcp:latest
+    # Keep hostname aligned with the service DNS name for DNS rebinding protection.
+    hostname: linear-mcp
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      LINEAR_API_KEY: ${LINEAR_API_KEY:?Set LINEAR_API_KEY in .env}
+      LINEAR_WORKSPACE_ID: ${LINEAR_WORKSPACE_ID:-}
+      PORT: ${PORT:-8000}
+    networks:
+      - mcp
+    read_only: true
+    tmpfs:
+      - /tmp
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    healthcheck:
+      test:
+        - CMD
+        - /app/.venv/bin/python
+        - -c
+        - "import os; from urllib.request import urlopen; urlopen(f'http://127.0.0.1:{os.environ.get(\"PORT\", \"8000\")}/health', timeout=3).close()"
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+
+  # Add your actual client service, retaining any other networks it needs:
+  # mcp-client:
+  #   image: your-client-image:your-pinned-version
+  #   networks:
+  #     - mcp
+  #   depends_on:
+  #     linear-mcp:
+  #       condition: service_healthy
+  # Configure that client to use http://linear-mcp:8000/mcp.
+
+networks:
+  mcp:
