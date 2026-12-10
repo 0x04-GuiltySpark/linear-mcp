@@ -52,7 +52,7 @@ elif request["method"] == "tools/call":
 
     def run(*arguments):
         return subprocess.run(
-            [str(SCRIPT), *arguments], text=True, capture_output=True, env=env, timeout=10
+            [str(SCRIPT), *arguments], text=True, capture_output=True, env=env, timeout=30
         )
 
     return run, response, calls, env

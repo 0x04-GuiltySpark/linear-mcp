@@ -3,12 +3,29 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import httpx
 import pytest
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
+
+# Allow for QEMU overhead when building and testing ARM64 images on AMD64 runners.
+STARTUP_TIMEOUT = 30.0
+SHUTDOWN_TIMEOUT = 15.0
+SSE_HEADER_TIMEOUT = 10.0
+
+
+def _stop_fixture(process: subprocess.Popen):
+    if process.poll() is not None:
+        return
+    process.terminate()
+    try:
+        process.wait(timeout=SHUTDOWN_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        process.kill()
+        process.wait(timeout=SHUTDOWN_TIMEOUT)
 
 
 async def _start_fixture(port: int):
@@ -19,9 +36,10 @@ async def _start_fixture(port: int):
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
     )
+    deadline = time.monotonic() + STARTUP_TIMEOUT
     try:
-        async with httpx.AsyncClient() as client:
-            for _ in range(100):
+        async with httpx.AsyncClient(trust_env=False) as client:
+            while time.monotonic() < deadline:
                 try:
                     if (await client.get(url + "/health")).status_code == 200:
                         return process
@@ -32,8 +50,7 @@ async def _start_fixture(port: int):
                 await asyncio.sleep(0.05)
         raise AssertionError("HTTP fixture failed to start")
     except BaseException:
-        process.terminate()
-        process.wait(timeout=5)
+        _stop_fixture(process)
         raise
 
 
@@ -73,8 +90,7 @@ async def test_existing_http_client_reconnects_after_actual_service_restart(path
             await session.initialize()
             before = await session.call_tool("linear_identity", {})
             before_proxy = await session.call_tool("mock_read", {"page": 1})
-            process.terminate()
-            process.wait(timeout=5)
+            _stop_fixture(process)
             process = await _start_fixture(port)
             after = await session.call_tool("linear_identity", {})
             assert before.structuredContent == after.structuredContent
@@ -82,8 +98,7 @@ async def test_existing_http_client_reconnects_after_actual_service_restart(path
             after_proxy = await session.call_tool("mock_read", {"page": 1})
             assert before_proxy.structuredContent == after_proxy.structuredContent
     finally:
-        process.terminate()
-        process.wait(timeout=5)
+        _stop_fixture(process)
 
 
 @pytest.mark.parametrize("path", ["/mcp", "/mcp/"])
@@ -123,7 +138,7 @@ async def test_streamable_http_get_sse_and_notifications_do_not_hang(path):
 
             # Clients such as Antigravity open a standalone GET SSE stream during connect.
             async with (
-                asyncio.timeout(2),
+                asyncio.timeout(SSE_HEADER_TIMEOUT),
                 client.stream(
                     "GET",
                     url + path,
@@ -136,5 +151,4 @@ async def test_streamable_http_get_sse_and_notifications_do_not_hang(path):
                 assert stream.status_code == 200
                 assert stream.headers.get("content-type", "").startswith("text/event-stream")
     finally:
-        process.terminate()
-        process.wait(timeout=5)
+        _stop_fixture(process)
