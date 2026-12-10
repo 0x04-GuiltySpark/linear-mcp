@@ -71,25 +71,25 @@ def helper_tools():
     return [
         Tool(
             name="linear_identity",
-            description="Read the credential's user and workspace. Bootstrap only: other tools require matching LINEAR_WORKSPACE_ID. The API key determines the user.",
+            description="Read the authenticated user and workspace for this API key. Always available, including before LINEAR_WORKSPACE_ID is set; all other tools require a matching LINEAR_WORKSPACE_ID.",
             inputSchema=empty,
             annotations=inspection,
         ),
         Tool(
             name="linear_inbox",
-            description="Read one page of the verified user's Inbox, including read and unread entries. Optional since filters updatedAt inclusively using a timezone-aware ISO timestamp. Never changes read/snooze state. Use pageInfo to continue.",
+            description="Read one page of the verified user's Inbox notifications, including read and unread entries, without modifying read or snooze state. Optional since filters updatedAt inclusively using a timezone-aware ISO-8601 timestamp. Pass pageInfo.endCursor as after to read the next page.",
             inputSchema=inbox,
             annotations=inspection,
         ),
         Tool(
             name="linear_assigned_issues",
-            description="Read one page of the verified user's active in-progress assigned issues and current status-entry timestamps for 30-day reminders. Use pageInfo to continue.",
+            description="Read one page of the verified user's active in-progress assigned issues with status_entered_at timestamps showing when each issue entered its current state. Pass pageInfo.endCursor as after to read the next page.",
             inputSchema=page,
             annotations=inspection,
         ),
         Tool(
             name="linear_capabilities",
-            description="Verify identity, official MCP discovery, Inbox and assigned-issue API access using read-only probes. Reports gaps explicitly.",
+            description="Verify workspace identity, official Linear hosted MCP discovery, Inbox access and assigned-issue access using read-only probes. Reports any missing permissions or discovery gaps explicitly.",
             inputSchema=empty,
             annotations=inspection,
         ),
@@ -320,7 +320,7 @@ class Linear:
             else:
                 raise ServiceError(
                     "RESPONSE_LIMIT",
-                    "Issue state history exceeds the read budget; no reminder age inferred.",
+                    "Issue state history exceeds the read budget; cannot establish status_entered_at.",
                 )
         return issues
 
