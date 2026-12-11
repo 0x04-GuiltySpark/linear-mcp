@@ -3,7 +3,7 @@ name = "streaming-tech-linear-mcp"
 version = "0.1.0"
 description = "Connect AI agents to Linear over Streamable HTTP with workspace verification and personal Inbox reads"
 requires-python = ">=3.12"
-dependencies = ["mcp==1.26.0", "httpx>=0.28,<0.29", "jsonschema>=4.23,<5"]
+dependencies = ["mcp==1.30.0", "httpx>=0.28,<0.29", "jsonschema>=4.23,<5", "referencing>=0.37,<0.38"]
 
 [dependency-groups]
 dev = ["pytest>=8.4,<9", "pytest-asyncio>=1,<2", "ruff>=0.13,<1"]

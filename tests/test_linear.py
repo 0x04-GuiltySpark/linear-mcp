@@ -294,3 +294,142 @@ def test_credential_fields_values_and_logging(capsys):
     finally:
         root.handlers[:] = handlers
         root.setLevel(level)
+
+
+@pytest.mark.parametrize("schema_field", ["inputSchema", "outputSchema"])
+@pytest.mark.parametrize(
+    "schema_keyword, reference",
+    [
+        ("$id", "#local"),
+        ("$id", "https://private-key.invalid/schema"),
+        ("$ref", "https://private-key.invalid/schema"),
+        ("$ref", "file:///private-key/schema.json"),
+        ("$ref", "relative-private-key.json"),
+        ("$dynamicRef", "https://private-key.invalid/schema#anchor"),
+        ("$dynamicRef", "file:///private-key/schema.json#anchor"),
+    ],
+)
+async def test_hosted_schema_rejected_before_forwarding_or_external_access(
+    monkeypatch, schema_field, schema_keyword, reference
+):
+    from pathlib import Path
+
+    from mcp.types import ListToolsResult
+
+    external_access = []
+    forwarded = []
+
+    def forbidden_external_access(*args, **kwargs):
+        external_access.append(True)
+        raise AssertionError("Tool schemas must not read files or contact another origin")
+
+    monkeypatch.setattr("urllib.request.urlopen", forbidden_external_access)
+    monkeypatch.setattr("socket.create_connection", forbidden_external_access)
+    monkeypatch.setattr("socket.getaddrinfo", forbidden_external_access)
+    monkeypatch.setattr(Path, "open", forbidden_external_access)
+    monkeypatch.setattr("builtins.open", forbidden_external_access)
+    tool = Tool(
+        name="hosted_tool",
+        inputSchema={"type": "object"},
+        outputSchema={"type": "object"},
+        annotations=ToolAnnotations(readOnlyHint=False),
+    ).model_copy(
+        update={
+            schema_field: {
+                "type": "object",
+                "$defs": {"unused": {"allOf": [{schema_keyword: reference}]}},
+            }
+        }
+    )
+
+    class Session:
+        async def list_tools(self, cursor=None):
+            return ListToolsResult(tools=[tool])
+
+        async def call_tool(self, name, arguments):
+            forwarded.append(name)
+            raise AssertionError("An unsafe schema reached the hosted operation")
+
+    @asynccontextmanager
+    async def upstream():
+        yield Session()
+
+    service = client(lambda _: api(IDENTITY), upstream=upstream)
+    try:
+        assert "hosted_tool" not in {tool.name for tool in await service.list_tools()}
+        response = await service.call("hosted_tool", {})
+        error = response.structuredContent["error"]
+        assert response.isError and error["code"] == "UPSTREAM_UNAVAILABLE"
+        assert error["execution_status"] == "no_write_started"
+        assert reference not in response.model_dump_json()
+        assert "private-key" not in response.model_dump_json()
+        assert not external_access and not forwarded
+    finally:
+        await service.client.aclose()
+
+
+async def test_document_refs_validate_inputs_and_wrapped_outputs_without_retrieval(monkeypatch):
+    import jsonschema
+    from mcp.types import ListToolsResult
+
+    from src.linear import result, validate_tool_arguments
+
+    forwarded = []
+
+    def forbidden_retrieval(*args, **kwargs):
+        pytest.fail("A document reference attempted external retrieval")
+
+    monkeypatch.setattr("urllib.request.urlopen", forbidden_retrieval)
+    monkeypatch.setattr("socket.create_connection", forbidden_retrieval)
+    input_schema = {
+        "type": "object",
+        "$defs": {"Title": {"type": "string", "minLength": 1}},
+        "properties": {"title": {"$ref": "#/$defs/Title"}},
+        "required": ["title"],
+    }
+    output_schema = {
+        "type": "object",
+        "$defs": {"Id": {"$anchor": "Id", "type": "string"}},
+        "properties": {
+            "id": {"$ref": "#/$defs/Id"},
+            "title": {"$ref": "#/properties/id"},
+            "alias": {"$ref": "#Id"},
+        },
+        "required": ["id", "title", "alias"],
+    }
+    tool = Tool(
+        name="hosted_tool",
+        inputSchema=input_schema,
+        outputSchema=output_schema,
+        annotations=ToolAnnotations(readOnlyHint=True),
+    )
+
+    class Session:
+        async def list_tools(self, cursor=None):
+            return ListToolsResult(tools=[tool])
+
+        async def call_tool(self, name, arguments):
+            forwarded.append(arguments)
+            return result({"id": "item", "title": arguments["title"], "alias": "item"})
+
+    @asynccontextmanager
+    async def upstream():
+        yield Session()
+
+    service = client(lambda _: api(IDENTITY), upstream=upstream)
+    try:
+        exposed = next(tool for tool in await service.list_tools() if tool.name == "hosted_tool")
+        response = await service.call("hosted_tool", {"title": "Investigate"})
+        assert not response.isError
+        validate_tool_arguments(response.structuredContent, exposed.outputSchema)
+        validate_tool_arguments(
+            {"execution_status": "completed", "result_omitted": True}, exposed.outputSchema
+        )
+        with pytest.raises(jsonschema.ValidationError):
+            validate_tool_arguments({"id": 4, "title": "a", "alias": "b"}, exposed.outputSchema)
+        invalid = await service.call("hosted_tool", {"title": 4})
+        assert invalid.isError
+        assert invalid.structuredContent["error"]["code"] == "INVALID_ARGUMENT"
+        assert forwarded == [{"title": "Investigate"}]
+    finally:
+        await service.client.aclose()

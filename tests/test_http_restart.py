@@ -12,9 +12,9 @@ from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 
 # Allow for QEMU overhead when building and testing ARM64 images on AMD64 runners.
-STARTUP_TIMEOUT = 30.0
-SHUTDOWN_TIMEOUT = 15.0
-SSE_HEADER_TIMEOUT = 10.0
+STARTUP_TIMEOUT = 90.0
+SHUTDOWN_TIMEOUT = 30.0
+SSE_HEADER_TIMEOUT = 20.0
 
 
 def _stop_fixture(process: subprocess.Popen):

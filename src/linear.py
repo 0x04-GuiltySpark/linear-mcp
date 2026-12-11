@@ -12,6 +12,8 @@ import jsonschema
 from mcp import ClientSession
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import CallToolResult, TextContent, Tool, ToolAnnotations
+from referencing import Registry
+from referencing.exceptions import NoSuchResource
 
 from src.security import Redactor
 
@@ -32,6 +34,59 @@ class ServiceError(Exception):
         super().__init__(message)
         self.code = code
         self.details = details
+
+
+def deny_remote_schema(uri: str):
+    raise NoSuchResource(ref=uri)
+
+
+def inspect_tool_schema(schema: dict) -> None:
+    pending: list[object] = [schema]
+    while pending:
+        value = pending.pop()
+        if isinstance(value, dict):
+            for key, child in value.items():
+                if key == "$id" or (
+                    key in {"$ref", "$dynamicRef"}
+                    and (not isinstance(child, str) or not child.startswith("#"))
+                ):
+                    raise ServiceError(
+                        "UPSTREAM_UNAVAILABLE",
+                        "Upstream tool schema is unavailable; no operation was started.",
+                    )
+                pending.append(child)
+        elif isinstance(value, list):
+            pending.extend(value)
+
+
+def validate_tool_arguments(arguments: dict, schema: dict) -> None:
+    inspect_tool_schema(schema)
+    validator_type = jsonschema.validators.validator_for(
+        schema, default=jsonschema.Draft202012Validator
+    )
+    validator_type.check_schema(schema)
+    validator_type(schema, registry=Registry(retrieve=deny_remote_schema)).validate(arguments)
+
+
+def completion_output_schema(schema: dict) -> dict:
+    # Wrapping changes JSON pointer locations within the same schema document.
+    def relocate(value: object) -> object:
+        if isinstance(value, list):
+            return [relocate(item) for item in value]
+        if isinstance(value, dict):
+            relocated = {}
+            for key, child in value.items():
+                if (
+                    key in {"$ref", "$dynamicRef"}
+                    and isinstance(child, str)
+                    and (child == "#" or child.startswith("#/"))
+                ):
+                    child = "#/anyOf/0" + child[1:]
+                relocated[key] = relocate(child)
+            return relocated
+        return value
+
+    return {"type": "object", "anyOf": [relocate(schema), COMPLETION_SCHEMA]}
 
 
 @dataclass(frozen=True)
@@ -194,6 +249,10 @@ class Linear:
         cursor = None
         for _ in range(100):
             page = await session.list_tools(cursor=cursor)
+            for tool in page.tools:
+                inspect_tool_schema(tool.inputSchema)
+                if tool.outputSchema is not None:
+                    inspect_tool_schema(tool.outputSchema)
             tools.extend(page.tools)
             if not page.nextCursor:
                 break
@@ -214,12 +273,8 @@ class Linear:
         exposed = []
         for tool in tools:
             if tool.outputSchema:
-                original = dict(tool.outputSchema)
-                original.setdefault("$id", f"urn:linear-mcp:tool:{tool.name}")
                 tool = tool.model_copy(
-                    update={
-                        "outputSchema": {"type": "object", "anyOf": [original, COMPLETION_SCHEMA]}
-                    }
+                    update={"outputSchema": completion_output_schema(tool.outputSchema)}
                 )
             exposed.append(tool)
         return exposed
@@ -330,7 +385,7 @@ class Linear:
             async with asyncio.timeout(TIMEOUT), self.capacity:
                 helpers = {tool.name: tool for tool in helper_tools()}
                 if name in helpers:
-                    jsonschema.validate(arguments, helpers[name].inputSchema)
+                    validate_tool_arguments(arguments, helpers[name].inputSchema)
                 if name == "linear_identity":
                     response = result(await self.identity(False))
                 else:
@@ -363,7 +418,7 @@ class Linear:
                                         "UNKNOWN_TOOL",
                                         "Rediscover this installation's tools before retrying.",
                                     )
-                                jsonschema.validate(arguments, selected.inputSchema)
+                                validate_tool_arguments(arguments, selected.inputSchema)
                                 mutation = not (
                                     selected.annotations
                                     and selected.annotations.readOnlyHint is True
