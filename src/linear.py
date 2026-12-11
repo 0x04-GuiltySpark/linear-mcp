@@ -22,6 +22,7 @@ MCP_URL = "https://mcp.linear.app/mcp"
 MAX_BYTES = 16 * 1024 * 1024
 TIMEOUT = 30
 PAGE_INFO = "pageInfo { hasNextPage endCursor }"
+ASSIGNED_STATE_TYPES = ("triage", "backlog", "unstarted", "started", "completed", "canceled")
 COMPLETION_SCHEMA = {
     "type": "object",
     "properties": {"execution_status": {"const": "completed"}, "result_omitted": {"const": True}},
@@ -123,6 +124,13 @@ def helper_tools():
     }
     inbox = json.loads(json.dumps(page))
     inbox["properties"]["since"] = {"type": ["string", "null"]}
+    assigned = json.loads(json.dumps(page))
+    assigned["properties"]["state_type"] = {
+        "type": ["string", "null"],
+        "enum": [*ASSIGNED_STATE_TYPES, None],
+        "default": "started",
+        "description": "Optional Linear workflow state type filter (defaults to 'started'). Pass null to include assigned issues across all state types.",
+    }
     return [
         Tool(
             name="linear_identity",
@@ -138,8 +146,8 @@ def helper_tools():
         ),
         Tool(
             name="linear_assigned_issues",
-            description="Read one page of the verified user's active in-progress assigned issues with status_entered_at timestamps showing when each issue entered its current state. Pass pageInfo.endCursor as after to read the next page.",
-            inputSchema=page,
+            description="Read one page of the verified user's assigned issues. Optional state_type filters Linear's workflow state type and defaults to 'started'; pass null to include all state types, or choose triage, backlog, unstarted, started, completed or canceled. Started issues include status_entered_at timestamps showing when each issue entered its current state; non-started issues return status_entered_at as null. Pass pageInfo.endCursor as after to read the next page.",
+            inputSchema=assigned,
             annotations=inspection,
         ),
         Tool(
@@ -321,10 +329,17 @@ class Linear:
             raise ServiceError("IDENTITY_MISMATCH", "Inbox returned a different recipient.")
         return notifications
 
-    async def assigned_issues(self, user_id: str, first=50, after=None):
+    async def assigned_issues(
+        self, user_id: str, first=50, after=None, state_type: str | None = "started"
+    ):
+        if state_type is not None and state_type not in ASSIGNED_STATE_TYPES:
+            raise ServiceError(
+                "INVALID_ARGUMENT",
+                "state_type must be null or one of triage, backlog, unstarted, started, completed or canceled.",
+            )
         query = (
-            """query Assigned($first:Int!, $after:String, $user:String!) {
-          user(id:$user) { assignedIssues(first:$first, after:$after, filter:{state:{type:{eq:"started"}}}) {
+            """query Assigned($first:Int!, $after:String, $user:String!, $filter:IssueFilter) {
+          user(id:$user) { assignedIssues(first:$first, after:$after, filter:$filter) {
             nodes { id identifier title url assignee { id } state { id name type }
               stateHistory(first:1) { nodes { id startedAt endedAt stateId } pageInfo { hasNextPage endCursor } }
             }
@@ -332,7 +347,10 @@ class Linear:
             + PAGE_INFO
             + " } } }"
         )
-        data = await self.graphql(query, {"first": first, "after": after, "user": user_id})
+        issue_filter = {"state": {"type": {"eq": state_type}}} if state_type is not None else None
+        data = await self.graphql(
+            query, {"first": first, "after": after, "user": user_id, "filter": issue_filter}
+        )
         issues = data["user"]["assignedIssues"]
         for issue in issues["nodes"]:
             if issue["assignee"] is None or issue["assignee"]["id"] != user_id:

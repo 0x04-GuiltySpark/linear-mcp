@@ -184,6 +184,55 @@ async def test_current_state_history_paginates_without_inferring_age():
     ] == "STATUS_HISTORY_UNAVAILABLE"
 
 
+async def test_assigned_issues_state_type_filter_defaults_to_started_and_supports_all_states():
+    seen_filters = []
+    backlog_issue = {
+        "id": "i-backlog",
+        "assignee": {"id": "user"},
+        "state": {"id": "state-backlog", "name": "Backlog", "type": "backlog"},
+        "stateHistory": {"nodes": [], "pageInfo": {"hasNextPage": False, "endCursor": None}},
+    }
+
+    def handler(body):
+        if "query Assigned" in body["query"]:
+            seen_filters.append(body["variables"]["filter"])
+            return api(
+                {
+                    "user": {
+                        "assignedIssues": {
+                            **PAGE,
+                            "nodes": [json.loads(json.dumps(backlog_issue))],
+                        }
+                    }
+                }
+            )
+        return api(IDENTITY)
+
+    service = client(handler)
+    # Default filters to started (backlog issue still skips started-only history check cleanly).
+    default_res = await service.call("linear_assigned_issues", {})
+    assert not default_res.isError
+    assert seen_filters[-1] == {"state": {"type": {"eq": "started"}}}
+    assert default_res.structuredContent["nodes"][0]["status_entered_at"] is None
+
+    # Explicit state_type filters to the requested Linear workflow state type.
+    backlog_res = await service.call("linear_assigned_issues", {"state_type": "backlog"})
+    assert not backlog_res.isError
+    assert seen_filters[-1] == {"state": {"type": {"eq": "backlog"}}}
+    assert backlog_res.structuredContent["nodes"][0]["status_entered_at"] is None
+
+    # Passing null clears the state filter to return all workflow state types.
+    all_res = await service.call("linear_assigned_issues", {"state_type": None})
+    assert not all_res.isError
+    assert seen_filters[-1] is None
+
+    # Invalid state_type is rejected before contacting Linear.
+    invalid = await service.call("linear_assigned_issues", {"state_type": "unknown"})
+    assert invalid.isError
+    assert invalid.structuredContent["error"]["code"] == "INVALID_ARGUMENT"
+    assert len(seen_filters) == 3
+
+
 async def test_preserves_official_tools_and_never_replays_uncertain_write():
     calls = []
     tool = Tool(

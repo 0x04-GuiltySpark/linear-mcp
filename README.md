@@ -37,7 +37,7 @@ Keep `.env` private and outside source control. On Linux, use `chmod 600 .env`. 
 
 ### Run on a Docker host
 
-Use [docker-compose.yml](docker-compose.yml) when your MCP client runs on the host. It publishes the port on loopback so your host agent can connect to **`http://127.0.0.1:8000/mcp`**.
+Use [docker-compose.yml](docker-compose.yml) when your MCP client runs on the host. It publishes the port on loopback so your host client can connect to **`http://127.0.0.1:8000/mcp`**.
 
 ```bash
 docker compose up -d
@@ -45,7 +45,7 @@ docker compose up -d
 
 ### Run as a sidecar
 
-Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your agent runs in a Docker stack. Attach the agent to the template's private `mcp` network and connect to **`http://linear-mcp:8000/mcp`**. This template keeps the MCP port on that network and sets `hostname: linear-mcp` so DNS rebinding protection accepts the service DNS name.
+Use [docker-compose.sidecar.yml](docker-compose.sidecar.yml) when your MCP client runs in a Docker stack. Attach the client to the template's private `mcp` network and connect to **`http://linear-mcp:8000/mcp`**. This template keeps the MCP port on that network and sets `hostname: linear-mcp` so DNS rebinding protection accepts the service DNS name.
 
 ```bash
 docker compose -f docker-compose.sidecar.yml up -d
@@ -111,7 +111,7 @@ For a sidecar deployment, check `/health` from the shared client network; the ex
 
 ## Tools and troubleshooting
 
-Connected agents receive server instructions, the four local helper tools and Linear's official hosted MCP tool catalogue with upstream names, schemas and annotations preserved. See the [tools guide](docs/tools.md) for local helper contracts, upstream proxy behaviour and error codes.
+Connected MCP clients receive server instructions, the four local helper tools and Linear's official hosted MCP tool catalogue with upstream names, schemas and annotations preserved. See the [tools guide](docs/tools.md) for local helper contracts, upstream proxy behaviour and error codes.
 
 | Symptom                                | Check                                                                                                  |
 | -------------------------------------- | ------------------------------------------------------------------------------------------------------ |

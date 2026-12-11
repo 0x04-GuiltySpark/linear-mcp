@@ -15,4 +15,10 @@ Follow the Ruff and pytest configuration in `pyproject.toml`: Python 3.12+, LF l
 
 Before publishing a branch or PR, review every proposed commit for code quality and plain language, including identifiers, comments, documentation, test names and commit messages. Describe the actual operation or behaviour and remove vague claims and unnecessary terminology. Keep PR descriptions brief and focused on the problem and solution.
 
-Keep implementation, helper scripts, documentation and tests independent of specific customers, deployment names and real workspace or user IDs. Preserve workspace verification on every call, credential redaction across logs and HTTP responses, streaming SSE pass-through in `SanitisedHTTP`, no-replay write semantics, no-redirect outbound requests and native tool annotations.
+Keep the implementation, documentation, examples, tests, tool descriptions and MCP server instructions independent of specific customers, deployments, agent harnesses, skills and operational workflows.
+
+Document service capabilities, configuration, tool contracts, permissions, technical usage and security boundaries. Business rules, monitoring thresholds, reporting formats, escalation policies, scheduled tasks and organisation-specific workflows belong in the consuming application.
+
+Do not assume that MCP clients have shell access, local filesystem access, persistent memory or an interactive human operator. Document any optional capabilities that require these features separately.
+
+Keep helper scripts and tests free of real workspace or user IDs. Preserve workspace verification on every call, credential redaction across logs and HTTP responses, streaming SSE pass-through in `SanitisedHTTP`, no-replay write semantics, no-redirect outbound requests and native tool annotations.
