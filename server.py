@@ -67,8 +67,8 @@ def create_app(service: Linear, port: int = DEFAULT_PORT):
         )
         return ServerResult(response)
 
-    # Validation uses freshly discovered upstream schemas within the same timeout.
-    # The SDK decorator otherwise discovers tools again before that timeout begins.
+    # Validation uses the cached upstream catalogue, rediscovered when a tool is missing, within
+    # the same timeout. The SDK decorator would otherwise discover tools again on every call.
     server.request_handlers[CallToolRequest] = call_tool
 
     hostname = socket.gethostname()
