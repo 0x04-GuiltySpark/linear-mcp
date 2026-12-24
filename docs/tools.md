@@ -22,7 +22,13 @@ All tools verify the live workspace against `LINEAR_WORKSPACE_ID` (except `linea
 
 Once `LINEAR_WORKSPACE_ID` matches the key's workspace, `tools/list` discovers Linear's hosted MCP catalogue dynamically and exposes every upstream tool with its upstream name, input schema and tool annotations preserved.
 
-Upstream tool calls validate arguments against the freshly discovered upstream JSON schema before forwarding. When an upstream tool declares an `outputSchema`, the exposed schema retains the original schema branch and adds an `anyOf` branch for the bounded oversized-write completion notice (`{"execution_status": "completed", "result_omitted": true}`).
+Upstream tool calls validate arguments against the upstream JSON schema before forwarding. The discovered catalogue is cached for five minutes and shared by `tools/list` and tool calls, so listing tools while the cache is current makes no hosted MCP request. A call for a tool missing from the cache rediscovers the catalogue once before returning `UNKNOWN_TOOL`, and `linear_capabilities` always rediscovers it. When an upstream tool declares an `outputSchema`, the exposed schema retains the original schema branch and adds an `anyOf` branch for the bounded oversized-write completion notice (`{"execution_status": "completed", "result_omitted": true}`).
+
+## Rate limiting
+
+When Linear answers HTTP 429 or GraphQL `RATELIMITED`, the sidecar stops sending requests to that endpoint instead of retrying. The pause follows the `Retry-After` header, or 10 seconds without one. If the first request after a pause is limited again, the pause doubles, up to 15 minutes. A successful request resets it. Calls made during a pause return `RATE_LIMITED` with `retry_after_seconds` and send nothing to Linear.
+
+The GraphQL API (`linear_identity`, `linear_inbox`, `linear_assigned_issues` and workspace verification) and the hosted MCP endpoint pause independently, so a hosted MCP limit does not block the helper reads. While a pause is active, or the hosted MCP is unreachable, `tools/list` keeps returning the last discovered catalogue so clients do not lose tools.
 
 ## Input notes
 
